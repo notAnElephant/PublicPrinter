@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-import asyncio
 import argparse
+import asyncio
 import logging
-
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
+import os
 
 import PIL.Image
+import PIL.ImageDraw
+import PIL.ImageFont
+from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
 
 # CRC8 table extracted from APK, pretty standard though
 crc8_table = (
@@ -117,36 +119,35 @@ def detect_printer(detected, advertisement_data):
     if detected.name == printer_name:
         device = detected
     else:
-        print(f"Printer name is {printer_name}, detected.name is {detected.name}")
+        print(f"Found device: {detected.name}")
 
 
 def notification_handler(sender, data):
     global debug
     if debug:
         print("{0}: [ {1} ]".format(sender, " ".join("{:02X}".format(x) for x in data)))
-    
+
     if tuple(data) == XOff:
         print("ERROR: printer data overrun!")
         return
-    
+
     if data[2] == GetDevState:
         # print("printer status byte: {:08b}".format(data[6]))
-        if debug:
-            print(f"Status Response: {data.hex()}")
-            # Attempt to interpret based on common protocols for these printers
-            # data[6] is usually the status byte in the 'standard' protocol
-            status_byte = data[6] if len(data) > 6 else 0
-            print(f"Status Byte (Idx 6): {status_byte:08b}")
-            
-            if status_byte & 0b1:
-                print("Status: No Paper")
-            if status_byte & 0b10:
-                print("Status: Paper Positions Open (Warehouse)")
-            if status_byte & 0b100:
-                print("Status: Overheating")
-            if status_byte & 0b1000:
-                print("warning: low battery! print quality might be affected…")
-        
+        print(f"Status Response: {data.hex()}")
+        # Attempt to interpret based on common protocols for these printers
+        # data[6] is usually the status byte in the 'standard' protocol
+        status_byte = data[6] if len(data) > 6 else 0
+        print(f"Status Byte (Idx 6): {status_byte:08b}")
+
+        if status_byte & 0b1:
+            print("Status: No Paper")
+        if status_byte & 0b10:
+            print("Status: Paper Positions Open (Warehouse)")
+        if status_byte & 0b100:
+            print("Status: Overheating")
+        if status_byte & 0b1000:
+            print("warning: low battery! print quality might be affected…")
+
         if len(data) > 6 and (data[6] & 0b1000):
             print("warning: low battery! print quality might be affected…")
         return
@@ -172,12 +173,12 @@ async def connect_and_send(data):
 
     if debug:
         print(f"Connecting to {device.address}...")
-    
+
     try:
         async with BleakClient(device) as client:
             if debug:
                 print(f"Connected to {client.address}. MTU: {client.mtu_size}")
-            
+
             # Set up callback to handle messages from the printer
             if debug:
                 print(f"Subscribing to notifications on {NotifyCharacteristic}...")
@@ -185,23 +186,23 @@ async def connect_and_send(data):
 
             if debug:
                 print(f"Sending {len(data)} bytes of data in chunks of {packet_length} bytes...")
-            
+
             total_bytes = len(data)
             sent_bytes = 0
-            
+
             while data:
                 # Cut the command stream up into pieces small enough for the printer to handle
                 chunk = data[:packet_length]
                 await client.write_gatt_char(PrinterCharacteristic, bytearray(chunk))
                 data = data[packet_length:]
                 sent_bytes += len(chunk)
-                
+
                 # if debug and sent_bytes % (packet_length * 10) == 0:
                 #     print(f"Sent {sent_bytes}/{total_bytes} bytes...")
 
                 if throttle is not None:
                     await asyncio.sleep(throttle)
-            
+
             if debug:
                 print(f"Finished sending {sent_bytes} bytes.")
 
@@ -292,6 +293,37 @@ def render_image(img):
     return cmdqueue
 
 
+def render_text_to_image(text_content):
+    # determine font path
+    font_path = os.path.join(os.path.dirname(__file__), "fonts", "Consolas.ttf")
+    font_size = 40
+
+    try:
+        font = PIL.ImageFont.truetype(font_path, font_size)
+    except IOError:
+        print(f"Warning: Could not load font at {font_path}, using default.")
+        font = PIL.ImageFont.load_default()
+        # Default font is very small, might need scaling or just accept it
+
+    # Calculate image size needed
+    # ImageFont.getbbox or getsize (deprecated)
+    # Using a dummy image to measure text
+    dummy_draw = PIL.ImageDraw.Draw(PIL.Image.new("1", (1, 1)))
+    bbox = dummy_draw.textbbox((0, 0), text_content, font=font)
+    text_width = bbox[2] - bbox[0]
+    text_height = bbox[3] - bbox[1]
+
+    # Add some padding
+    img_width = max(PrinterWidth, text_width + 20)
+    img_height = text_height + 20
+
+    image = PIL.Image.new("RGB", (img_width, img_height), (255, 255, 255))
+    draw = PIL.ImageDraw.Draw(image)
+    draw.text((10, 10), text_content, font=font, fill=(0, 0, 0))
+
+    return image
+
+
 parser = argparse.ArgumentParser(
     description="Prints a given image to a GB01 thermal printer.")
 name_args = parser.add_mutually_exclusive_group(required=True)
@@ -300,6 +332,8 @@ name_args.add_argument("filename", nargs='?',
 name_args.add_argument("-e", "--eject",
                        help="don't print an image, just feed some blank paper",
                        action="store_true")
+name_args.add_argument("-x", "--text",
+                       help="text string to print instead of an image file")
 feed_args = parser.add_mutually_exclusive_group()
 feed_args.add_argument("-E", "--no-eject",
                        help="don't feed blank paper after printing the image",
@@ -323,14 +357,14 @@ contrast_args.add_argument("-d", "--dark",
                            action="store_const", dest="contrast", const=2)
 parser.add_argument("-A", "--address",
                     help="MAC address of printer in hex (rightmost digits, colons optional)")
-parser.add_argument("-D", "--debug", default=True,
+parser.add_argument("-D", "--debug",
                     help="output notifications received from printer, in hex",
                     action="store_true")
 parser.add_argument("-n", "--name", default="MX10",
                     help="device name of printer (default: MX10)")
 throttle_args = parser.add_mutually_exclusive_group()
 throttle_args.add_argument("-t", "--throttle", type=float, default=throttle, metavar="SECONDS",
-                           help="delay between sending command queue packets (default: {})".format(throttle),)
+                           help="delay between sending command queue packets (default: {})".format(throttle), )
 throttle_args.add_argument("-T", "--no-throttle",
                            help="don't wait while sending data",
                            action="store_const", dest="throttle", const=None)
@@ -354,7 +388,15 @@ if args.scale_feed:
 
 print_data = request_status()
 if not args.eject:
-    image = PIL.Image.open(args.filename)
+    if args.text:
+        image = render_text_to_image(args.text)
+    elif args.filename:
+        image = PIL.Image.open(args.filename)
+    else:
+        # Should ideally be caught by argparse, but as a fallback
+        print("Error: No image or text provided.")
+        exit(1)
+
     print_data = print_data + render_image(image)
 if not args.no_eject:
     print_data = print_data + blank_paper(feed_lines)
