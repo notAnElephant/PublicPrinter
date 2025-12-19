@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import argparse
+import logging
 
 from bleak import BleakClient, BleakScanner
 from bleak.exc import BleakError
@@ -107,56 +108,106 @@ debug = False
 
 def detect_printer(detected, advertisement_data):
     global device
+    if debug:
+        print(f"Scanned: {detected.name} ({detected.address}) RSSI: {advertisement_data.rssi}")
     if address:
         cut_addr = detected.address.replace(":", "")[-(len(address)):].upper()
         if cut_addr != address:
             return
-    if detected.name == 'MX10':
+    if detected.name == printer_name:
         device = detected
+    else:
+        print(f"Printer name is {printer_name}, detected.name is {detected.name}")
 
 
 def notification_handler(sender, data):
     global debug
     if debug:
         print("{0}: [ {1} ]".format(sender, " ".join("{:02X}".format(x) for x in data)))
+    
     if tuple(data) == XOff:
         print("ERROR: printer data overrun!")
         return
+    
     if data[2] == GetDevState:
-        if data[6] & 0b1000:
-            print("warning: low battery! print quality might be affected…")
         # print("printer status byte: {:08b}".format(data[6]))
-        # xxxxxxx1 no_paper ("No paper.")
-        # xxxxxx10 paper_positions_open ("Warehouse.")
-        # xxxxx100 too_hot ("Too hot, please let me take a break.")
-        # xxxx1000 no_power_please_charge ("I have no electricity, please charge")
-        # I don't know if multiple status bits can be on at once, but if they are, then iPrint won't detect them.
-        # In any case, I think the low battery flag is the only one the GB01 uses.
-        # It also turns out this flag might not turn on, even when the battery's so low the printer shuts itself off…
+        if debug:
+            print(f"Status Response: {data.hex()}")
+            # Attempt to interpret based on common protocols for these printers
+            # data[6] is usually the status byte in the 'standard' protocol
+            status_byte = data[6] if len(data) > 6 else 0
+            print(f"Status Byte (Idx 6): {status_byte:08b}")
+            
+            if status_byte & 0b1:
+                print("Status: No Paper")
+            if status_byte & 0b10:
+                print("Status: Paper Positions Open (Warehouse)")
+            if status_byte & 0b100:
+                print("Status: Overheating")
+            if status_byte & 0b1000:
+                print("warning: low battery! print quality might be affected…")
+        
+        if len(data) > 6 and (data[6] & 0b1000):
+            print("warning: low battery! print quality might be affected…")
         return
 
 
 async def connect_and_send(data):
+    if debug:
+        print("Starting scan for printer...")
     scanner = BleakScanner(detection_callback=detect_printer)
     await scanner.start()
     for x in range(50):
         await asyncio.sleep(0.1)
         if device:
+            if debug:
+                print(f"Device found: {device.name} ({device.address})")
             break
     await scanner.stop()
+    if debug:
+        print("Scan stopped.")
 
     if not device:
         raise BleakError(f"The printer was not found.")
-    async with BleakClient(device) as client:
-        # Set up callback to handle messages from the printer
-        await client.start_notify(NotifyCharacteristic, notification_handler)
 
-        # while data:
-        #     # Cut the command stream up into pieces small enough for the printer to handle
-        #     await client.write_gatt_char(PrinterCharacteristic, bytearray(data[:packet_length]))
-        #     data = data[packet_length:]
-        #     if throttle is not None:
-        #         await asyncio.sleep(throttle)
+    if debug:
+        print(f"Connecting to {device.address}...")
+    
+    try:
+        async with BleakClient(device) as client:
+            if debug:
+                print(f"Connected to {client.address}. MTU: {client.mtu_size}")
+            
+            # Set up callback to handle messages from the printer
+            if debug:
+                print(f"Subscribing to notifications on {NotifyCharacteristic}...")
+            await client.start_notify(NotifyCharacteristic, notification_handler)
+
+            if debug:
+                print(f"Sending {len(data)} bytes of data in chunks of {packet_length} bytes...")
+            
+            total_bytes = len(data)
+            sent_bytes = 0
+            
+            while data:
+                # Cut the command stream up into pieces small enough for the printer to handle
+                chunk = data[:packet_length]
+                await client.write_gatt_char(PrinterCharacteristic, bytearray(chunk))
+                data = data[packet_length:]
+                sent_bytes += len(chunk)
+                
+                # if debug and sent_bytes % (packet_length * 10) == 0:
+                #     print(f"Sent {sent_bytes}/{total_bytes} bytes...")
+
+                if throttle is not None:
+                    await asyncio.sleep(throttle)
+            
+            if debug:
+                print(f"Finished sending {sent_bytes} bytes.")
+
+    except Exception as e:
+        print(f"An error occurred during connection or transmission: {e}")
+        raise
 
 
 def request_status():
@@ -272,9 +323,11 @@ contrast_args.add_argument("-d", "--dark",
                            action="store_const", dest="contrast", const=2)
 parser.add_argument("-A", "--address",
                     help="MAC address of printer in hex (rightmost digits, colons optional)")
-parser.add_argument("-D", "--debug",
+parser.add_argument("-D", "--debug", default=True,
                     help="output notifications received from printer, in hex",
                     action="store_true")
+parser.add_argument("-n", "--name", default="MX10",
+                    help="device name of printer (default: MX10)")
 throttle_args = parser.add_mutually_exclusive_group()
 throttle_args.add_argument("-t", "--throttle", type=float, default=throttle, metavar="SECONDS",
                            help="delay between sending command queue packets (default: {})".format(throttle),)
@@ -285,6 +338,9 @@ parser.add_argument("-p", "--packetsize", type=int, default=packet_length, metav
                     help="length of a command queue packet (default: {})".format(packet_length))
 args = parser.parse_args()
 debug = args.debug
+if debug:
+    logging.basicConfig(level=logging.DEBUG)
+printer_name = args.name
 if args.contrast:
     contrast = args.contrast
 if args.address:
