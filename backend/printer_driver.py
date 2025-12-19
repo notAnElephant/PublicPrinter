@@ -184,7 +184,7 @@ class ThermalPrinter:
 
     def render_text_to_image(self, text_content, font_path=None):
         if not font_path:
-            font_path = os.path.join(os.path.dirname(__file__), "text", "Consolas.ttf")
+            font_path = os.path.join(os.path.dirname(__file__), "fonts", "Consolas.ttf")
         font_size = 40
         try:
             font = PIL.ImageFont.truetype(font_path, font_size)

@@ -1,0 +1,200 @@
+import React, { useState } from 'react';
+import {
+  Container,
+  Typography,
+  TextField,
+  Button,
+  Box,
+  Paper,
+  Tabs,
+  Tab,
+  Slider,
+  FormControl,
+  InputLabel,
+  Select,
+  MenuItem,
+  CircularProgress,
+  Alert,
+  Snackbar,
+  IconButton
+} from '@mui/material';
+import { CloudUpload as CloudUploadIcon, Print as PrintIcon } from '@mui/icons-material';
+import axios from 'axios';
+
+const API_BASE = 'http://localhost:8000';
+
+function App() {
+  const [tab, setTab] = useState(0);
+  const [text, setText] = useState('');
+  const [file, setFile] = useState<File | null>(null);
+  const [printerName, setPrinterName] = useState('MX10');
+  const [contrast, setContrast] = useState(1);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState(false);
+
+  const handlePrintText = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      await axios.post(`${API_BASE}/print/text`, {
+        text,
+        name: printerName,
+        contrast
+      });
+      setSuccess(true);
+    } catch (err: any) {
+      setError(err.response?.data?.detail || 'Failed to print text');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePrintImage = async () => {
+    if (!file) return;
+    setLoading(true);
+    setError(null);
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('name', printerName);
+    formData.append('contrast', contrast.toString());
+
+    try {
+      await axios.post(`${API_BASE}/print/image`, formData);
+      setSuccess(true);
+    } catch (err: any) {
+      setError(err.response?.data?.detail || 'Failed to print image');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Container maxWidth="sm" sx={{ mt: 4 }}>
+      <Typography variant="h4" gutterBottom align="center" sx={{ fontWeight: 'bold', color: 'primary.main' }}>
+        Thermal Print Center
+      </Typography>
+      
+      <Paper elevation={3} sx={{ p: 0, borderRadius: 2, overflow: 'hidden' }}>
+        <Tabs 
+          value={tab} 
+          onChange={(_, v) => setTab(v)} 
+          variant="fullWidth"
+          indicatorColor="primary"
+          textColor="primary"
+        >
+          <Tab label="Print Text" />
+          <Tab label="Print Image" />
+        </Tabs>
+
+        <Box sx={{ p: 3 }}>
+          <Box sx={{ mb: 3 }}>
+            <TextField
+              label="Printer Name"
+              fullWidth
+              value={printerName}
+              onChange={(e) => setPrinterName(e.target.value)}
+              variant="outlined"
+              size="small"
+              sx={{ mb: 2 }}
+            />
+            
+            <Typography gutterBottom variant="body2" color="textSecondary">
+              Contrast Level
+            </Typography>
+            <Slider
+              value={contrast}
+              onChange={(_, v) => setContrast(v as number)}
+              step={1}
+              marks
+              min={0}
+              max={2}
+              valueLabelDisplay="auto"
+              valueLabelFormat={(v) => ['Light', 'Medium', 'Dark'][v]}
+            />
+          </Box>
+
+          {tab === 0 && (
+            <Box>
+              <TextField
+                label="Enter text to print"
+                multiline
+                rows={4}
+                fullWidth
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                variant="outlined"
+                placeholder="Type something here..."
+              />
+              <Button
+                variant="contained"
+                fullWidth
+                startIcon={loading ? <CircularProgress size={20} color="inherit" /> : <PrintIcon />}
+                onClick={handlePrintText}
+                disabled={loading || !text.trim()}
+                sx={{ mt: 2, py: 1.5 }}
+              >
+                {loading ? 'Printing...' : 'Print Text'}
+              </Button>
+            </Box>
+          )}
+
+          {tab === 1 && (
+            <Box textAlign="center">
+              <Box 
+                sx={{ 
+                  border: '2px dashed', 
+                  borderColor: 'divider', 
+                  borderRadius: 2, 
+                  p: 4, 
+                  mb: 2,
+                  bgcolor: 'action.hover',
+                  cursor: 'pointer',
+                  position: 'relative'
+                }}
+                onClick={() => document.getElementById('fileInput')?.click()}
+              >
+                <input
+                  type="file"
+                  id="fileInput"
+                  hidden
+                  onChange={(e) => setFile(e.target.files?.[0] || null)}
+                  accept="image/*"
+                />
+                <CloudUploadIcon sx={{ fontSize: 48, color: 'text.secondary', mb: 1 }} />
+                <Typography variant="body1">
+                  {file ? file.name : 'Click to upload image'}
+                </Typography>
+              </Box>
+              <Button
+                variant="contained"
+                fullWidth
+                startIcon={loading ? <CircularProgress size={20} color="inherit" /> : <PrintIcon />}
+                onClick={handlePrintImage}
+                disabled={loading || !file}
+                sx={{ mt: 1, py: 1.5 }}
+              >
+                {loading ? 'Printing...' : 'Print Image'}
+              </Button>
+            </Box>
+          )}
+        </Box>
+      </Paper>
+
+      {error && (
+        <Alert severity="error" sx={{ mt: 2 }} onClose={() => setError(null)}>
+          {error}
+        </Alert>
+      )}
+
+      <Snackbar
+        open={success}
+        autoHideDuration={4000}
+        onClose={() => setSuccess(false)}
+        message="Print job sent successfully!"
+      />
+    </Container>
+  );
+}
+
+export default App;
