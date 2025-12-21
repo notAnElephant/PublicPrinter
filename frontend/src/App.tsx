@@ -17,6 +17,7 @@ import axios from "axios";
 import {useState} from "react";
 
 const API_BASE = "http://localhost:8000";
+const TWITCH_CHANNEL = "TheCatPrinter";
 
 function App() {
     const [tab, setTab] = useState(0);
@@ -26,6 +27,7 @@ function App() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState(false);
+    const [successMessage, setSuccessMessage] = useState("");
 
     const printerName = "MX10";
 
@@ -33,11 +35,12 @@ function App() {
         setLoading(true);
         setError(null);
         try {
-            await axios.post(`${API_BASE}/print/text`, {
+            const response = await axios.post(`${API_BASE}/print/text`, {
                 text,
                 name: printerName,
                 contrast,
             });
+            setSuccessMessage(`Success! Pos: #${response.data.queue_position}`);
             setSuccess(true);
         } catch (err: any) {
             setError(err.response?.data?.detail || "Failed to print text");
@@ -56,7 +59,8 @@ function App() {
         formData.append("contrast", contrast.toString());
 
         try {
-            await axios.post(`${API_BASE}/print/image`, formData);
+            const response = await axios.post(`${API_BASE}/print/image`, formData);
+            setSuccessMessage(`Success! Pos: #${response.data.queue_position}`);
             setSuccess(true);
         } catch (err: any) {
             setError(err.response?.data?.detail || "Failed to print image");
@@ -66,7 +70,27 @@ function App() {
     };
 
     return (
-        <Container maxWidth="sm" sx={{mt: 4}}>
+        <Container maxWidth="sm" sx={{mt: 4, mb: 10}}>
+            <Paper
+                elevation={4}
+                sx={{
+                    overflow: "hidden",
+                    borderRadius: 2,
+                    mb: 4,
+                    bgcolor: "black",
+                    aspectRatio: "16/9",
+                }}
+            >
+                <iframe
+                    src={`https://player.twitch.tv/?channel=${TWITCH_CHANNEL}&parent=localhost&parent=127.0.0.1&muted=true`}
+                    height="100%"
+                    width="100%"
+                    allowFullScreen
+                    style={{border: "none"}}
+                    title="Live Printer Feed"
+                />
+            </Paper>
+
             <Typography
                 variant="h4"
                 gutterBottom
@@ -196,7 +220,7 @@ function App() {
                 open={success}
                 autoHideDuration={4000}
                 onClose={() => setSuccess(false)}
-                message="Print job sent successfully!"
+                message={successMessage}
             />
         </Container>
     );
