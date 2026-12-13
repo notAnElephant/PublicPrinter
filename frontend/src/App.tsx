@@ -23,20 +23,16 @@ twitchPlayer.searchParams.set("channel", twitchChannel);
 twitchPlayer.searchParams.set("parent", window.location.hostname);
 twitchPlayer.searchParams.set("muted", "true");
 
-type PrintStatus = "pending_approval" | "queued" | "sending" | "sent" | "rendered" | "failed" | "rejected";
+type PrintStatus = "queued" | "sending" | "sent" | "rendered" | "failed";
 type PrintJob = {job_id: string; status: PrintStatus};
 
 const jobMessages: Record<PrintStatus, string> = {
-    pending_approval: "Latest job is waiting for owner approval.",
     queued: "Latest job is queued.",
     sending: "Sending the latest job to the printer…",
     sent: "Latest job sent to the printer.",
     rendered: "Dry run complete. The latest job was rendered.",
     failed: "The latest job failed. Check the printer before trying again.",
-    rejected: "The latest job was declined by the owner.",
 };
-
-const activeStatuses: PrintStatus[] = ["pending_approval", "queued", "sending"];
 
 function submissionError(error: unknown, fallback: string) {
     if (axios.isAxiosError<{detail?: unknown}>(error)) {
@@ -57,7 +53,7 @@ function App() {
     const [job, setJob] = useState<PrintJob | null>(null);
     const [statusError, setStatusError] = useState<{jobId: string; message: string} | null>(null);
 
-    const activeJobId = job && activeStatuses.includes(job.status) ? job.job_id : null;
+    const activeJobId = job?.status === "queued" || job?.status === "sending" ? job.job_id : null;
     const jobStatusWarning = statusError?.jobId === job?.job_id ? statusError?.message : undefined;
 
     useEffect(() => {
@@ -76,7 +72,7 @@ function App() {
                 if (controller.signal.aborted) return;
                 setJob((current) => current?.job_id === jobId ? data : current);
                 setStatusError((current) => current?.jobId === jobId ? null : current);
-                if (!activeStatuses.includes(data.status)) return;
+                if (data.status !== "queued" && data.status !== "sending") return;
             } catch (error) {
                 if (controller.signal.aborted) return;
                 if (axios.isAxiosError(error) && error.response?.status === 404) {
@@ -288,7 +284,7 @@ function App() {
             )}
 
             {job && (
-                <Alert severity={jobStatusWarning || job.status === "rejected" ? "warning" : job.status === "failed" ? "error" : "info"} sx={{mt: 2}}>
+                <Alert severity={jobStatusWarning ? "warning" : job.status === "failed" ? "error" : "info"} sx={{mt: 2}}>
                     {jobStatusWarning ?? jobMessages[job.status]}
                 </Alert>
             )}

@@ -37,27 +37,19 @@ Text and image submissions return a `job_id`. Poll `GET /print/jobs/{job_id}` fo
 
 Run one backend worker. The queue and the 100 most recent finished job statuses live in memory and reset on restart.
 
-### Moderating public submissions
-
-Before exposing the printer to public submissions, set `PRINT_REQUIRE_APPROVAL=1` and `PRINT_OWNER_TOKEN` on the backend. Generate the token with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`. For systemd, put both values in a protected environment file and reference it with `EnvironmentFile=` in the service. Only the owner needs the token.
-
-Open `/owner` on the backend and unlock the page with the token. Use HTTPS or access the page through a private connection such as an SSH tunnel. The owner page uses its own backend URL, so it can also be opened as `/api/owner` when that prefix is proxied to FastAPI. If the public proxy only routes print and status requests, use the backend directly over the private connection for moderation.
-
-Public mode starts paused on every backend restart. Select **Resume printing** to accept submissions. Select **Refresh submissions** to see pending jobs. Read the text or open the image preview before selecting **Approve** or **Reject**. Approval places the same job ID in the print queue. A rejection is visible to the submitter. Pending and queued jobs share 20 slots and reset with the backend.
-
-**Pause printing** stops accepting new work and holds queued jobs until you resume. You can still review or approve pending submissions while paused. A transfer already in progress may finish. Set only `PRINT_OWNER_TOKEN` if you want the pause control with immediate printing on a private setup.
-
-Run the moderation checks from `backend` with `.venv/bin/python -m unittest -v test_moderation`. The tests use the in-process API and simulate a failed printer transfer.
-
 ### Printer and submission limits
 
 Set `PRINT_PRINTER_NAME` in the backend environment to change the Bluetooth target from `MX10`. Older clients can still submit a printer name in their requests, but the backend ignores it.
 
-The backend accepts up to six submission attempts per rolling minute across both print endpoints, including invalid requests. The limit is shared by all clients and resets when the backend restarts. A `429` response includes `Retry-After`.
+Valid submissions enter the print queue immediately. Each visitor IP gets six submission attempts per rolling minute across text and image, including invalid requests. Visitors sharing a public IP share that allowance. The limiter resets when the backend restarts. A `429` response includes `Retry-After`.
+
+If the backend is behind a reverse proxy, forward the visitor address and configure Uvicorn's `FORWARDED_ALLOW_IPS` to trust only the actual proxy addresses. Use `127.0.0.1` as the origin host when Cloudflare Tunnel runs on the same machine. Otherwise, requests arriving without the visitor address share the proxy's allowance.
 
 Text is limited to 1,000 characters and 20 lines. Images are limited to 5 MiB, 4 million source pixels, and 1,200 printed rows after resizing. Contrast accepts values from 0 to 2.
 
 Short text jobs feed extra paper to target at least 220 combined rows of print and feed, with a minimum feed of 112 rows. Check the starting values on the MX10 before relying on them for tear-off.
+
+Run the submission and dry-run checks from `backend` with `.venv/bin/python -m unittest -v test_printing`.
 
 ### Printing from the Pi terminal
 

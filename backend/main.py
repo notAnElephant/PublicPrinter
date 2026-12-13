@@ -2,20 +2,16 @@ import asyncio
 import io
 import logging
 import os
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
-from hmac import compare_digest
 from math import ceil
-from pathlib import Path
-from re import fullmatch
 from time import monotonic
 from typing import Annotated
 from uuid import UUID, uuid4
 import PIL.Image
-from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException, Response
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.types import ASGIApp, Receive, Scope, Send
 from printer_driver import ThermalPrinter
@@ -26,8 +22,6 @@ logger = logging.getLogger(__name__)
 
 # Queue for print jobs
 print_queue = asyncio.Queue(maxsize=20)
-pending_jobs = {}
-print_ready = asyncio.Event()
 job_statuses = {}
 finished_jobs = deque()
 finished_job_limit = 100
@@ -35,9 +29,6 @@ finished_job_limit = 100
 # Printer instance
 printer = ThermalPrinter(name=os.getenv("PRINT_PRINTER_NAME", "MX10"), debug=True)
 dry_run = os.getenv("PRINT_DRY_RUN") == "1"
-approval_required = os.getenv("PRINT_REQUIRE_APPROVAL") == "1"
-owner_token = os.getenv("PRINT_OWNER_TOKEN", "")
-printing_paused = approval_required
 last_printer_result = None
 
 MAX_TEXT_LENGTH = 1000
@@ -49,14 +40,12 @@ MIN_TEXT_PRINT_AND_FEED_LINES = 220
 SUBMISSION_LIMIT = 6
 SUBMISSION_WINDOW_SECONDS = 60
 BODY_LIMITS = {"/print/text": 16 * 1024, "/print/image": MAX_UPLOAD_BYTES + 16 * 1024}
-owner_bearer = HTTPBearer(auto_error=False)
-owner_page = Path(__file__).with_name("moderation.html")
 
 
 class PrintSubmissionLimits:
     def __init__(self, app: ASGIApp):
         self.app = app
-        self.submissions: deque[float] = deque()
+        self.submissions: OrderedDict[str, deque[float]] = OrderedDict()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -70,16 +59,19 @@ class PrintSubmissionLimits:
         if limit is None:
             await self.app(scope, receive, send)
             return
-        if printing_paused:
-            response = JSONResponse({"detail": "Printing is paused."}, status_code=503)
-            await response(scope, receive, send)
-            return
-
         now = monotonic()
-        while self.submissions and now - self.submissions[0] >= SUBMISSION_WINDOW_SECONDS:
-            self.submissions.popleft()
-        if len(self.submissions) >= SUBMISSION_LIMIT:
-            retry_after = ceil(SUBMISSION_WINDOW_SECONDS - (now - self.submissions[0]))
+        cutoff = now - SUBMISSION_WINDOW_SECONDS
+        while self.submissions and next(iter(self.submissions.values()))[-1] <= cutoff:
+            self.submissions.popitem(last=False)
+
+        # Use the server-resolved address for anonymous visitors.
+        client = scope.get("client")
+        host = client[0] if client else ""
+        attempts = self.submissions.setdefault(host, deque())
+        while attempts and attempts[0] <= cutoff:
+            attempts.popleft()
+        if len(attempts) >= SUBMISSION_LIMIT:
+            retry_after = ceil(attempts[0] - cutoff)
             response = JSONResponse(
                 {"detail": "Too many print submissions. Try again shortly."},
                 status_code=429,
@@ -87,7 +79,8 @@ class PrintSubmissionLimits:
             )
             await response(scope, receive, send)
             return
-        self.submissions.append(now)
+        attempts.append(now)
+        self.submissions.move_to_end(host)
 
         # Bound the actual body before FastAPI parses JSON or multipart data.
         body = bytearray()
@@ -118,14 +111,8 @@ class PrintSubmissionLimits:
         await self.app(scope, receive_body, send)
 
 
-def ensure_can_submit():
-    if printing_paused:
-        raise HTTPException(status_code=503, detail="Printing is paused.")
-    if print_queue.qsize() + len(pending_jobs) >= print_queue.maxsize:
-        raise HTTPException(status_code=503, detail="Queue is full, please try again later.")
-
-
-def enqueue_print(job_id, job):
+def enqueue_print(job):
+    job_id = uuid4()
     try:
         print_queue.put_nowait((job_id, job))
     except asyncio.QueueFull as exc:
@@ -133,20 +120,12 @@ def enqueue_print(job_id, job):
             status_code=503, detail="Queue is full, please try again later."
         ) from exc
     job_statuses[job_id] = "queued"
-    if not printing_paused:
-        print_ready.set()
-    return {"job_id": job_id, "status": "queued", "queue_position": print_queue.qsize()}
-
-
-def submit_print(job):
-    ensure_can_submit()
-    job_id = uuid4()
-    if approval_required:
-        pending_jobs[job_id] = job
-        job_statuses[job_id] = "pending_approval"
-        return {"job_id": job_id, "status": "pending_approval", "message": "Waiting for owner approval"}
-
-    return {**enqueue_print(job_id, job), "message": f"{job['type'].capitalize()} added to print queue"}
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "queue_position": print_queue.qsize(),
+        "message": f"{job['type'].capitalize()} added to print queue",
+    }
 
 
 def finish_job(job_id, status):
@@ -163,11 +142,8 @@ async def process_print_queue():
         logger.info("Dry run enabled. Print jobs will be rendered without Bluetooth.")
     while True:
         try:
-            # Wait for a job and for printing to be enabled.
-            await print_ready.wait()
-            job_id, job = print_queue.get_nowait()
-            if print_queue.empty():
-                print_ready.clear()
+            # Wait for a job.
+            job_id, job = await print_queue.get()
             logger.info(f"Processing job. Queue size: {print_queue.qsize()}")
             
             try:
@@ -219,8 +195,6 @@ async def process_print_queue():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if (approval_required or owner_token) and not fullmatch(r"[A-Za-z0-9_-]{32,}", owner_token):
-        raise RuntimeError("Set PRINT_OWNER_TOKEN to a URL-safe token of at least 32 characters.")
     # Startup: Start the worker
     worker_task = asyncio.create_task(process_print_queue())
     try:
@@ -254,7 +228,7 @@ async def print_text(request: TextPrintRequest):
         raise HTTPException(status_code=422, detail="Enter text to print.")
     if request.text.count("\n") >= MAX_TEXT_LINES:
         raise HTTPException(status_code=422, detail=f"Text can have at most {MAX_TEXT_LINES} lines.")
-    return submit_print({
+    return enqueue_print({
         "type": "text",
         "content": request.text,
         "contrast": request.contrast
@@ -265,7 +239,8 @@ async def print_image(
         file: UploadFile = File(...),
         contrast: Annotated[int, Form(ge=0, le=2)] = 1,
 ):
-    ensure_can_submit()
+    if print_queue.full():
+        raise HTTPException(status_code=503, detail="Queue is full, please try again later.")
 
     contents = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(contents) > MAX_UPLOAD_BYTES:
@@ -279,107 +254,18 @@ async def print_image(
                 raise HTTPException(status_code=413, detail="This image would print too tall.")
             uploaded_image.verify()
         with PIL.Image.open(io.BytesIO(contents)) as uploaded_image:
-            # Keep only the print-sized image while the job waits for review.
+            # Keep only the print-sized image in the queue.
             image = printer.resize_for_print(uploaded_image).convert("RGB")
     except PIL.Image.DecompressionBombError as exc:
         raise HTTPException(status_code=413, detail="Images can have at most 4 million pixels.") from exc
     except (OSError, ValueError, SyntaxError) as exc:
         raise HTTPException(status_code=400, detail="Invalid image file") from exc
 
-    return submit_print({
+    return enqueue_print({
         "type": "image",
         "content": image,
         "contrast": contrast
     })
-
-
-async def require_owner(
-    response: Response,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(owner_bearer)],
-):
-    if not owner_token:
-        raise HTTPException(status_code=404, detail="Owner controls are disabled.")
-    if not credentials or not compare_digest(credentials.credentials.encode(), owner_token.encode()):
-        raise HTTPException(
-            status_code=401,
-            detail="Enter a valid owner token.",
-            headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
-        )
-    response.headers["Cache-Control"] = "no-store"
-
-
-@app.get("/owner", include_in_schema=False)
-async def show_owner_page():
-    if not owner_token:
-        raise HTTPException(status_code=404, detail="Owner controls are disabled.")
-    return FileResponse(owner_page, media_type="text/html", headers={
-        "Cache-Control": "no-store",
-        "Content-Security-Policy": (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-            "img-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-        ),
-    })
-
-
-@app.get("/owner/jobs", dependencies=[Depends(require_owner)])
-async def list_pending_jobs():
-    jobs = []
-    for job_id, job in pending_jobs.items():
-        item = {"job_id": job_id, "type": job["type"], "contrast": job["contrast"]}
-        if job["type"] == "text":
-            item["text"] = job["content"]
-        jobs.append(item)
-    return {"paused": printing_paused, "approval_required": approval_required, "jobs": jobs}
-
-
-def get_pending_job(job_id):
-    job = pending_jobs.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job is no longer waiting for approval.")
-    return job
-
-
-@app.get("/owner/jobs/{job_id}/image", dependencies=[Depends(require_owner)])
-async def preview_pending_image(job_id: UUID):
-    job = get_pending_job(job_id)
-    if job["type"] != "image":
-        raise HTTPException(status_code=404, detail="This job is not an image.")
-    with io.BytesIO() as preview:
-        job["content"].save(preview, format="PNG")
-        return Response(preview.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
-
-
-@app.post("/owner/jobs/{job_id}/approve", dependencies=[Depends(require_owner)])
-async def approve_print(job_id: UUID):
-    job = get_pending_job(job_id)
-    response = enqueue_print(job_id, job)
-    del pending_jobs[job_id]
-    return response
-
-
-@app.post("/owner/jobs/{job_id}/reject", dependencies=[Depends(require_owner)])
-async def reject_print(job_id: UUID):
-    get_pending_job(job_id)
-    del pending_jobs[job_id]
-    finish_job(job_id, "rejected")
-    return {"job_id": job_id, "status": "rejected"}
-
-
-@app.post("/owner/pause", dependencies=[Depends(require_owner)])
-async def pause_printing():
-    global printing_paused
-    printing_paused = True
-    print_ready.clear()
-    return {"paused": printing_paused}
-
-
-@app.post("/owner/resume", dependencies=[Depends(require_owner)])
-async def resume_printing():
-    global printing_paused
-    printing_paused = False
-    if not print_queue.empty():
-        print_ready.set()
-    return {"paused": printing_paused}
 
 
 @app.get("/print/jobs/{job_id}")
@@ -395,8 +281,6 @@ async def get_status():
     return {
         "status": "online",
         "dry_run": dry_run,
-        "paused": printing_paused,
-        "approval_required": approval_required,
         "last_printer_result": last_printer_result,
         "queue_size": print_queue.qsize(),
         "printer_name": printer.name
