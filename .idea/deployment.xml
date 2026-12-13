@@ -5,7 +5,7 @@
       <paths name="oliver@rpi.local:22 password">
         <serverdata>
           <mappings>
-            <mapping deploy="/tmp/pycharm_project_67" local="$PROJECT_DIR$/backend" />
+            <mapping deploy="/PublicPrinter/backend" local="$PROJECT_DIR$/backend" />
           </mappings>
         </serverdata>
       </paths>
