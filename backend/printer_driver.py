@@ -127,6 +127,22 @@ class ThermalPrinter:
             count = count - feed
         return blank_commands
 
+    def printed_image_size(self, image):
+        width, height = image.size
+        if width > PRINTER_WIDTH:
+            return PRINTER_WIDTH, max(1, int(height * (PRINTER_WIDTH / width)))
+        if width < PRINTER_WIDTH // 2:
+            scale = PRINTER_WIDTH // width
+            return width * scale, height * scale
+        return width, height
+
+    def resize_for_print(self, image):
+        print_size = self.printed_image_size(image)
+        if print_size == image.size:
+            return image
+        resample = PIL.Image.NEAREST if print_size[0] > image.width else None
+        return image.resize(print_size, resample=resample)
+
     def render_image(self, img):
         cmdqueue = []
         cmdqueue += format_message(CMD_SET_QUALITY, [0x33])
@@ -136,20 +152,10 @@ class ThermalPrinter:
         cmdqueue += format_message(CMD_OTHER_FEED_PAPER, IMG_PRINT_SPEED)
 
         header_l = self.header_lines
-        feed_l = self.feed_lines
-
-        if img.width > PRINTER_WIDTH:
-            scale = PRINTER_WIDTH / img.width
-            if self.scale_feed:
-                header_l = int(header_l * scale)
-                feed_l = int(feed_l * scale)
-            img = img.resize((PRINTER_WIDTH, int(img.height * scale)))
-        if img.width < (PRINTER_WIDTH // 2):
-            scale = PRINTER_WIDTH // img.width
-            if self.scale_feed:
-                header_l = int(header_l * scale)
-                feed_l = int(feed_l * scale)
-            img = img.resize((img.width * scale, img.height * scale), resample=PIL.Image.NEAREST)
+        original_width = img.width
+        img = self.resize_for_print(img)
+        if self.scale_feed:
+            header_l = int(header_l * (img.width / original_width))
         
         img = img.convert("RGB")
         img = img.convert("1")

@@ -16,27 +16,33 @@ import axios from "axios";
 import {useEffect, useState} from "react";
 
 const api = axios.create({baseURL: import.meta.env.VITE_API_BASE_URL || "/api"});
+const maxTextLength = 1000;
 const twitchChannel = import.meta.env.VITE_TWITCH_CHANNEL || "TheCatPrinter";
 const twitchPlayer = new URL("https://player.twitch.tv/");
 twitchPlayer.searchParams.set("channel", twitchChannel);
 twitchPlayer.searchParams.set("parent", window.location.hostname);
 twitchPlayer.searchParams.set("muted", "true");
 
-type PrintStatus = "queued" | "sending" | "sent" | "rendered" | "failed";
+type PrintStatus = "pending_approval" | "queued" | "sending" | "sent" | "rendered" | "failed" | "rejected";
 type PrintJob = {job_id: string; status: PrintStatus};
 
 const jobMessages: Record<PrintStatus, string> = {
+    pending_approval: "Latest job is waiting for owner approval.",
     queued: "Latest job is queued.",
     sending: "Sending the latest job to the printer…",
     sent: "Latest job sent to the printer.",
     rendered: "Dry run complete. The latest job was rendered.",
     failed: "The latest job failed. Check the printer before trying again.",
+    rejected: "The latest job was declined by the owner.",
 };
+
+const activeStatuses: PrintStatus[] = ["pending_approval", "queued", "sending"];
 
 function submissionError(error: unknown, fallback: string) {
     if (axios.isAxiosError<{detail?: unknown}>(error)) {
         const detail = error.response?.data?.detail;
         if (typeof detail === "string") return detail;
+        if (error.response?.status === 422) return "Check the print input and try again.";
     }
     return fallback;
 }
@@ -51,8 +57,7 @@ function App() {
     const [job, setJob] = useState<PrintJob | null>(null);
     const [statusError, setStatusError] = useState<{jobId: string; message: string} | null>(null);
 
-    const printerName = "MX10";
-    const activeJobId = job?.status === "queued" || job?.status === "sending" ? job.job_id : null;
+    const activeJobId = job && activeStatuses.includes(job.status) ? job.job_id : null;
     const jobStatusWarning = statusError?.jobId === job?.job_id ? statusError?.message : undefined;
 
     useEffect(() => {
@@ -71,7 +76,7 @@ function App() {
                 if (controller.signal.aborted) return;
                 setJob((current) => current?.job_id === jobId ? data : current);
                 setStatusError((current) => current?.jobId === jobId ? null : current);
-                if (data.status !== "queued" && data.status !== "sending") return;
+                if (!activeStatuses.includes(data.status)) return;
             } catch (error) {
                 if (controller.signal.aborted) return;
                 if (axios.isAxiosError(error) && error.response?.status === 404) {
@@ -95,7 +100,6 @@ function App() {
         try {
             const response = await api.post<PrintJob>("/print/text", {
                 text,
-                name: printerName,
                 contrast,
             });
             setJob(response.data);
@@ -113,7 +117,6 @@ function App() {
         setError(null);
         const formData = new FormData();
         formData.append("file", file);
-        formData.append("name", printerName);
         formData.append("contrast", contrast.toString());
 
         try {
@@ -166,8 +169,8 @@ function App() {
                     indicatorColor="primary"
                     textColor="primary"
                 >
-                    <Tab label="Print Text"/>
-                    <Tab label="Print Image"/>
+                    <Tab label="Print Text" id="print-text-tab" aria-controls="print-text-panel"/>
+                    <Tab label="Print Image" id="print-image-tab" aria-controls="print-image-panel"/>
                 </Tabs>
 
                 <Box sx={{p: 3}}>
@@ -187,8 +190,14 @@ function App() {
                         />
                     </Box>
 
-                    {tab === 0 && (
-                        <Box>
+                    <Box sx={{display: "grid", gridTemplateColumns: "minmax(0, 1fr)"}}>
+                        <Box
+                            role="tabpanel"
+                            id="print-text-panel"
+                            aria-labelledby="print-text-tab"
+                            aria-hidden={tab !== 0}
+                            sx={{gridArea: "1 / 1", display: "flex", flexDirection: "column", gap: 2, visibility: tab === 0 ? "visible" : "hidden"}}
+                        >
                             <TextField
                                 label="Enter text to print"
                                 multiline
@@ -198,6 +207,7 @@ function App() {
                                 onChange={(e) => setText(e.target.value)}
                                 variant="outlined"
                                 placeholder="Type something here..."
+                                slotProps={{htmlInput: {maxLength: maxTextLength}}}
                             />
                             <Button
                                 variant="contained"
@@ -211,22 +221,25 @@ function App() {
                                 }
                                 onClick={handlePrintText}
                                 disabled={loading || !text.trim()}
-                                sx={{mt: 2, py: 1.5}}
+                                sx={{mt: "auto", py: 1.5}}
                             >
                                 {loading ? "Submitting..." : "Print Text"}
                             </Button>
                         </Box>
-                    )}
-
-                    {tab === 1 && (
-                        <Box textAlign="center">
+                        <Box
+                            role="tabpanel"
+                            id="print-image-panel"
+                            aria-labelledby="print-image-tab"
+                            aria-hidden={tab !== 1}
+                            sx={{gridArea: "1 / 1", display: "flex", flexDirection: "column", gap: 2, visibility: tab === 1 ? "visible" : "hidden"}}
+                            textAlign="center"
+                        >
                             <Box
                                 sx={{
                                     border: "2px dashed",
                                     borderColor: "divider",
                                     borderRadius: 2,
                                     p: 4,
-                                    mb: 2,
                                     bgcolor: "action.hover",
                                     cursor: "pointer",
                                     position: "relative",
@@ -243,7 +256,7 @@ function App() {
                                 <CloudUploadIcon
                                     sx={{fontSize: 48, color: "text.secondary", mb: 1}}
                                 />
-                                <Typography variant="body1">
+                                <Typography variant="body1" sx={{overflowWrap: "anywhere"}}>
                                     {file ? file.name : "Click to upload image"}
                                 </Typography>
                             </Box>
@@ -259,12 +272,12 @@ function App() {
                                 }
                                 onClick={handlePrintImage}
                                 disabled={loading || !file}
-                                sx={{mt: 1, py: 1.5}}
+                                sx={{mt: "auto", py: 1.5}}
                             >
                                 {loading ? "Submitting..." : "Print Image"}
                             </Button>
                         </Box>
-                    )}
+                    </Box>
                 </Box>
             </Paper>
 
@@ -275,7 +288,7 @@ function App() {
             )}
 
             {job && (
-                <Alert severity={jobStatusWarning ? "warning" : job.status === "failed" ? "error" : "info"} sx={{mt: 2}}>
+                <Alert severity={jobStatusWarning || job.status === "rejected" ? "warning" : job.status === "failed" ? "error" : "info"} sx={{mt: 2}}>
                     {jobStatusWarning ?? jobMessages[job.status]}
                 </Alert>
             )}
