@@ -7,17 +7,39 @@ import {
     Container,
     Paper,
     Slider,
-    Snackbar,
     Tab,
     Tabs,
     TextField,
     Typography,
 } from "@mui/material";
 import axios from "axios";
-import {useState} from "react";
+import {useEffect, useState} from "react";
 
-const API_BASE = "http://localhost:8000";
-const TWITCH_CHANNEL = "TheCatPrinter";
+const api = axios.create({baseURL: import.meta.env.VITE_API_BASE_URL || "/api"});
+const twitchChannel = import.meta.env.VITE_TWITCH_CHANNEL || "TheCatPrinter";
+const twitchPlayer = new URL("https://player.twitch.tv/");
+twitchPlayer.searchParams.set("channel", twitchChannel);
+twitchPlayer.searchParams.set("parent", window.location.hostname);
+twitchPlayer.searchParams.set("muted", "true");
+
+type PrintStatus = "queued" | "sending" | "sent" | "rendered" | "failed";
+type PrintJob = {job_id: string; status: PrintStatus};
+
+const jobMessages: Record<PrintStatus, string> = {
+    queued: "Latest job is queued.",
+    sending: "Sending the latest job to the printer…",
+    sent: "Latest job sent to the printer.",
+    rendered: "Dry run complete. The latest job was rendered.",
+    failed: "The latest job failed. Check the printer before trying again.",
+};
+
+function submissionError(error: unknown, fallback: string) {
+    if (axios.isAxiosError<{detail?: unknown}>(error)) {
+        const detail = error.response?.data?.detail;
+        if (typeof detail === "string") return detail;
+    }
+    return fallback;
+}
 
 function App() {
     const [tab, setTab] = useState(0);
@@ -26,24 +48,60 @@ function App() {
     const [contrast, setContrast] = useState(1);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [success, setSuccess] = useState(false);
-    const [successMessage, setSuccessMessage] = useState("");
+    const [job, setJob] = useState<PrintJob | null>(null);
+    const [statusError, setStatusError] = useState<{jobId: string; message: string} | null>(null);
 
     const printerName = "MX10";
+    const activeJobId = job?.status === "queued" || job?.status === "sending" ? job.job_id : null;
+    const jobStatusWarning = statusError?.jobId === job?.job_id ? statusError?.message : undefined;
+
+    useEffect(() => {
+        if (!activeJobId) return;
+
+        const jobId = activeJobId;
+        const controller = new AbortController();
+        let timer = window.setTimeout(pollStatus, 1000);
+
+        async function pollStatus() {
+            try {
+                const {data} = await api.get<PrintJob>(`/print/jobs/${jobId}`, {
+                    signal: controller.signal,
+                    timeout: 5000,
+                });
+                if (controller.signal.aborted) return;
+                setJob((current) => current?.job_id === jobId ? data : current);
+                setStatusError((current) => current?.jobId === jobId ? null : current);
+                if (data.status !== "queued" && data.status !== "sending") return;
+            } catch (error) {
+                if (controller.signal.aborted) return;
+                if (axios.isAxiosError(error) && error.response?.status === 404) {
+                    setStatusError({jobId, message: "Status is no longer available for the latest job."});
+                    return;
+                }
+                setStatusError({jobId, message: "Could not check the latest job. Retrying…"});
+            }
+            timer = window.setTimeout(pollStatus, 1000);
+        }
+
+        return () => {
+            window.clearTimeout(timer);
+            controller.abort();
+        };
+    }, [activeJobId]);
 
     const handlePrintText = async () => {
         setLoading(true);
         setError(null);
         try {
-            const response = await axios.post(`${API_BASE}/print/text`, {
+            const response = await api.post<PrintJob>("/print/text", {
                 text,
                 name: printerName,
                 contrast,
             });
-            setSuccessMessage(`Success! Pos: #${response.data.queue_position}`);
-            setSuccess(true);
-        } catch (err: any) {
-            setError(err.response?.data?.detail || "Failed to print text");
+            setJob(response.data);
+            setStatusError(null);
+        } catch (err) {
+            setError(submissionError(err, "Could not queue text for printing"));
         } finally {
             setLoading(false);
         }
@@ -59,11 +117,11 @@ function App() {
         formData.append("contrast", contrast.toString());
 
         try {
-            const response = await axios.post(`${API_BASE}/print/image`, formData);
-            setSuccessMessage(`Success! Pos: #${response.data.queue_position}`);
-            setSuccess(true);
-        } catch (err: any) {
-            setError(err.response?.data?.detail || "Failed to print image");
+            const response = await api.post<PrintJob>("/print/image", formData);
+            setJob(response.data);
+            setStatusError(null);
+        } catch (err) {
+            setError(submissionError(err, "Could not queue the image for printing"));
         } finally {
             setLoading(false);
         }
@@ -82,7 +140,7 @@ function App() {
                 }}
             >
                 <iframe
-                    src={`https://player.twitch.tv/?channel=${TWITCH_CHANNEL}&parent=localhost&parent=127.0.0.1&muted=true`}
+                    src={twitchPlayer.href}
                     height="100%"
                     width="100%"
                     allowFullScreen
@@ -155,7 +213,7 @@ function App() {
                                 disabled={loading || !text.trim()}
                                 sx={{mt: 2, py: 1.5}}
                             >
-                                {loading ? "Printing..." : "Print Text"}
+                                {loading ? "Submitting..." : "Print Text"}
                             </Button>
                         </Box>
                     )}
@@ -203,7 +261,7 @@ function App() {
                                 disabled={loading || !file}
                                 sx={{mt: 1, py: 1.5}}
                             >
-                                {loading ? "Printing..." : "Print Image"}
+                                {loading ? "Submitting..." : "Print Image"}
                             </Button>
                         </Box>
                     )}
@@ -216,12 +274,11 @@ function App() {
                 </Alert>
             )}
 
-            <Snackbar
-                open={success}
-                autoHideDuration={4000}
-                onClose={() => setSuccess(false)}
-                message={successMessage}
-            />
+            {job && (
+                <Alert severity={jobStatusWarning ? "warning" : job.status === "failed" ? "error" : "info"} sx={{mt: 2}}>
+                    {jobStatusWarning ?? jobMessages[job.status]}
+                </Alert>
+            )}
         </Container>
     );
 }

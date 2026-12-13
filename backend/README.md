@@ -19,8 +19,20 @@ sudo apt install -y python3-pip python3-venv ffmpeg git
    ```bash
    python3 -m venv .venv
    source .venv/bin/activate
-   pip install -r requirements.txt  # Ensure you create this or install: fastapi uvicorn bleak pillow pydantic
+   python -m pip install -r requirements.txt
    ```
+
+### Local development without the printer
+
+From `backend`, run `PRINT_DRY_RUN=1 python main.py` with the virtual environment active.
+The worker queues and renders text and image jobs and logs the byte count without scanning for a Bluetooth device or printing. `GET /status` shows whether dry run is enabled.
+Run `python main.py` to use the real printer. `main.py` is the canonical entry point.
+
+### Print job status
+
+Text and image submissions return a `job_id`. Poll `GET /print/jobs/{job_id}` for `queued`, `sending`, `sent`, `rendered` (dry run), or `failed`. `sent` means the Bluetooth transfer finished. The printer does not confirm that the paper came out. `/status` exposes the result of the last attempted Bluetooth transfer, if any.
+
+Run one backend worker. The queue and the 100 most recent finished job statuses live in memory and reset on restart.
 
 ### Running as a Service
 To ensure the backend starts on boot:

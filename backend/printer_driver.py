@@ -4,8 +4,6 @@ import PIL.Image
 import PIL.ImageDraw
 import PIL.ImageFont
 import os
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
 
 # CRC8 table
 CRC8_TABLE = (
@@ -206,6 +204,9 @@ class ThermalPrinter:
         return image
 
     async def print_data(self, data):
+        from bleak import BleakClient, BleakScanner
+        from bleak.exc import BleakError
+
         if self.debug:
             print("Starting scan for printer...")
         scanner = BleakScanner(detection_callback=self.detect_printer)
